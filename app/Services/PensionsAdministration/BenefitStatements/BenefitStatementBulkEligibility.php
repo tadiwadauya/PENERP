@@ -36,14 +36,11 @@ class BenefitStatementBulkEligibility
                         $q->whereNull('me.effective_to')->orWhere('me.effective_to','>=',$date->toDateString());
                     });
             })
-            ->whereExists(function ($q) use ($employerId,$year,$month,$amountColumns) {
+            ->whereExists(function ($q) use ($employerId,$year,$month) {
                 $q->selectRaw('1')->from('member_contributions as mc')
                     ->whereColumn('mc.member_id','members.id')->where('mc.employer_id',$employerId)
                     ->where('mc.transaction_type','expected')->where('mc.period_year',$year)
-                    ->where('mc.period_month','<=',$month)
-                    ->where(function ($q) use ($amountColumns) {
-                        foreach ($amountColumns as $column) $q->orWhere('mc.'.$column,'>',0);
-                    });
+                    ->where('mc.period_month',$month);
             });
     }
 }

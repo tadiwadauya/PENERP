@@ -9,6 +9,7 @@ use App\Models\PensionsAdministration\Updates\Member;
 use App\Models\PensionsAdministration\Updates\MemberEmployment;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\Storage;
+use Illuminate\Support\Facades\DB;
 use RuntimeException;
 use Throwable;
 
@@ -122,6 +123,15 @@ class ContributionImportValidator
             );
         }
 
+        // Never overwrite an existing review or posting history. A fresh
+        // import must use a new batch; this method is not a reset operation.
+        if (ContributionImportRow::query()->where('import_batch_id', $batch->id)->exists()
+            || ContributionPeriodMemberStatus::query()->where('import_batch_id', $batch->id)->exists()
+            || (int) ($batch->posted_rows ?? 0) > 0
+            || in_array((string) $batch->status, ['processing', 'awaiting_review', 'posted', 'completed'], true)) {
+            throw new RuntimeException('This batch has already been processed or reviewed. Create a new batch for validation; existing batch data will not be replaced.');
+        }
+
         /*
         |--------------------------------------------------------------------------
         | Start Processing
@@ -198,19 +208,8 @@ class ContributionImportValidator
             |--------------------------------------------------------------------------
             */
 
-            ContributionPeriodMemberStatus::query()
-                ->where(
-                    'import_batch_id',
-                    $batch->id
-                )
-                ->delete();
-
-            ContributionImportRow::query()
-                ->where(
-                    'import_batch_id',
-                    $batch->id
-                )
-                ->delete();
+            // Existing results are protected by the pre-processing guard.
+            // No destructive cleanup is performed here.
 
             $batch->update([
                 'progress_percentage' => 20,
@@ -370,10 +369,6 @@ class ContributionImportValidator
                 if ($member) {
                     $existingMemberRows++;
 
-                    $scheduledMemberIds[
-                        $member->id
-                    ] = true;
-
                     $this->validateExistingMemberEmployer(
                         $batch,
                         $member,
@@ -383,30 +378,8 @@ class ContributionImportValidator
                     $this->validateExistingMemberIdentity(
                         $member,
                         $data,
+                        $errors,
                         $warnings
-                    );
-
-                    ContributionPeriodMemberStatus::updateOrCreate(
-                        [
-                            'contribution_period_id' =>
-                                $batch->contribution_period_id,
-
-                            'member_id' =>
-                                $member->id,
-                        ],
-                        [
-                            'employer_id' =>
-                                $batch->employer_id,
-
-                            'contribution_status' =>
-                                'contributed',
-
-                            'reason' =>
-                                'Member appears on the monthly expected contribution schedule.',
-
-                            'import_batch_id' =>
-                                $batch->id,
-                        ]
                     );
                 } elseif (
                     !(
@@ -471,6 +444,25 @@ class ContributionImportValidator
                 } else {
                     $validationStatus = 'valid';
                     $validRows++;
+                }
+
+                // Only a successfully identified, non-error existing member
+                // may be counted as scheduled or marked as contributed.
+                if ($member && $validationStatus !== 'error') {
+                    $scheduledMemberIds[$member->id] = true;
+
+                    ContributionPeriodMemberStatus::updateOrCreate(
+                        [
+                            'contribution_period_id' => $batch->contribution_period_id,
+                            'member_id' => $member->id,
+                        ],
+                        [
+                            'employer_id' => $batch->employer_id,
+                            'contribution_status' => 'contributed',
+                            'reason' => 'Member appears on the validated monthly expected contribution schedule.',
+                            'import_batch_id' => $batch->id,
+                        ]
+                    );
                 }
 
                 /*
@@ -823,6 +815,191 @@ class ContributionImportValidator
 
             throw $e;
         }
+    }
+
+    /**
+     * Revalidate existing, unposted staging rows without recreating them.
+     * All changes are atomic; posted/member-created rows are never touched.
+     */
+    public function revalidate(ContributionImportBatch $batch): void
+    {
+        DB::transaction(function () use ($batch): void {
+            $batch = ContributionImportBatch::query()->lockForUpdate()->findOrFail($batch->id);
+            $batch->load(['employer', 'contributionPeriod']);
+
+            if (!$batch->employer || !$batch->contributionPeriod) {
+                throw new RuntimeException('Batch employer or contribution period is missing.');
+            }
+            if ($batch->status !== 'awaiting_review' || (int) ($batch->posted_rows ?? 0) !== 0) {
+                throw new RuntimeException('Only awaiting-review batches with no posted rows may be revalidated.');
+            }
+            $rows = ContributionImportRow::query()->where('import_batch_id', $batch->id)
+                ->orderBy('row_number')->lockForUpdate()->get();
+            if ($rows->isEmpty()) {
+                throw new RuntimeException('No staging rows exist for this batch.');
+            }
+            if ($rows->contains(fn ($row) => (bool) $row->member_created || filled($row->created_member_id))) {
+                throw new RuntimeException('The batch has member-creation history and cannot be revalidated.');
+            }
+            $currency = strtoupper(trim((string) ($batch->currency_code ?? 'ZWG')));
+            if (!in_array($currency, ['ZWG', 'USD'], true)) {
+                throw new RuntimeException('Unsupported contribution currency.');
+            }
+            $disk = Storage::disk('local');
+            if (!$disk->exists($batch->file_path)) {
+                throw new RuntimeException('Original contribution workbook is missing.');
+            }
+            $filePath = $disk->path($batch->file_path);
+            if (filled($batch->file_hash) && !hash_equals(strtolower((string) $batch->file_hash), hash_file('sha256', $filePath))) {
+                throw new RuntimeException('Original contribution workbook checksum does not match.');
+            }
+            $excel = $this->excelReader->inspect($filePath);
+            $byNumber = $rows->keyBy(fn ($row) => (int) $row->row_number);
+            if ($byNumber->count() !== $rows->count()) {
+                throw new RuntimeException('Duplicate staging row numbers found. Revalidation stopped.');
+            }
+
+            $seenFingerprints = [];
+            $processed = 0;
+            $valid = 0;
+            $warning = 0;
+            $error = 0;
+            $existing = 0;
+            $new = 0;
+            $scheduled = [];
+            $totals = array_fill_keys([
+                'usd_basic_pay_total', 'usd_employee_contribution_total', 'usd_employer_contribution_total',
+                'usd_employee_avc_total', 'usd_employer_avc_total', 'zwg_basic_pay_total',
+                'zwg_employee_contribution_total', 'zwg_employer_contribution_total',
+                'zwg_employee_avc_total', 'zwg_employer_avc_total',
+            ], 0.0);
+
+            foreach ($this->excelReader->rows($filePath, $excel) as $excelRow) {
+                $number = (int) ($excelRow['row_number'] ?? 0);
+                $row = $byNumber->get($number);
+                if (!$row) {
+                    throw new RuntimeException("Workbook row {$number} has no corresponding staging row.");
+                }
+                $processed++;
+                $data = $this->mapCurrencyValues($currency, $excelRow['normalized_data'] ?? []);
+                $errors = [];
+                $warnings = [];
+                $this->validateRequiredMemberData($data, $errors);
+                $this->validateEmployerReference($batch, $data, $errors);
+                $this->validatePeriod($batch, $data, $warnings);
+                $fingerprint = $this->makeFingerprint($data);
+                if (isset($seenFingerprints[$fingerprint])) {
+                    $errors[] = 'Possible duplicate contribution row. It matches Excel row '.$seenFingerprints[$fingerprint].'.';
+                } else {
+                    $seenFingerprints[$fingerprint] = $number;
+                }
+                $match = $this->memberMatcher->match($batch->employer, $data);
+                $member = $match['member'] ?? null;
+                $matchType = $match['match_type'] ?? null;
+                $isNew = false;
+                if ($match['conflict'] ?? false) {
+                    $errors[] = $match['message'] ?? 'The member identifiers supplied in this row conflict.';
+                }
+                if ($member) {
+                    $existing++;
+                    $this->validateExistingMemberEmployer($batch, $member, $warnings);
+                    $this->validateExistingMemberIdentity($member, $data, $errors, $warnings);
+                } elseif (!($match['conflict'] ?? false)) {
+                    $isNew = true;
+                    $matchType = 'new_member';
+                    $this->validateNewMemberCandidate($batch, $data, $errors, $warnings);
+                    if (!$errors) {
+                        $new++;
+                    }
+                }
+                $this->validateFinancialValues($currency, $data, $isNew, $warnings);
+                $errors = array_values(array_unique($errors));
+                $warnings = array_values(array_unique($warnings));
+                $status = $errors ? 'error' : ($warnings ? 'warning' : 'valid');
+                if ($status === 'error') {
+                    $error++;
+                } elseif ($status === 'warning') {
+                    $warning++;
+                } else {
+                    $valid++;
+                }
+                if ($member && $status !== 'error') {
+                    $scheduled[$member->id] = true;
+                }
+                $this->addTotals($totals, $data);
+                $row->update([
+                    'raw_data' => $excelRow['raw_data'] ?? [],
+                    'normalized_data' => $data,
+                    'matched_member_id' => $member?->id,
+                    'match_type' => $matchType,
+                    'is_new_member' => $isNew,
+                    'validation_status' => $status,
+                    'error_messages' => $errors,
+                    'warning_messages' => $warnings,
+                ]);
+                $byNumber->forget($number);
+            }
+            if ($processed !== $rows->count() || $byNumber->isNotEmpty()) {
+                throw new RuntimeException('Workbook and staging row counts differ. Revalidation rolled back.');
+            }
+
+            // Only statuses owned by this batch are modified. Do not overwrite other batches.
+            $ownedStatuses = ContributionPeriodMemberStatus::query()
+                ->where('contribution_period_id', $batch->contribution_period_id)
+                ->where('import_batch_id', $batch->id)->lockForUpdate()->get()->keyBy('member_id');
+            foreach ($ownedStatuses as $memberId => $record) {
+                $record->update([
+                    'contribution_status' => isset($scheduled[$memberId]) ? 'contributed' : 'nil_contributor',
+                    'reason' => isset($scheduled[$memberId])
+                        ? 'Member appears on the revalidated monthly contribution schedule.'
+                        : 'Member did not appear on the revalidated monthly contribution schedule.',
+                ]);
+            }
+            foreach (array_keys($scheduled) as $memberId) {
+                if (!$ownedStatuses->has($memberId)) {
+                    $otherOwner = ContributionPeriodMemberStatus::query()
+                        ->where('contribution_period_id', $batch->contribution_period_id)
+                        ->where('member_id', $memberId)->exists();
+                    if ($otherOwner) {
+                        throw new RuntimeException("Member {$memberId} has a period status owned by another batch. Manual review required.");
+                    }
+                    ContributionPeriodMemberStatus::query()->create([
+                        'contribution_period_id' => $batch->contribution_period_id,
+                        'member_id' => $memberId,
+                        'employer_id' => $batch->employer_id,
+                        'contribution_status' => 'contributed',
+                        'reason' => 'Member appears on the revalidated monthly contribution schedule.',
+                        'import_batch_id' => $batch->id,
+                    ]);
+                }
+            }
+            $nil = ContributionPeriodMemberStatus::query()
+                ->where('contribution_period_id', $batch->contribution_period_id)
+                ->where('import_batch_id', $batch->id)
+                ->where('contribution_status', 'nil_contributor')->count();
+            $batch->update(array_merge($totals, [
+                'total_rows' => $processed,
+                'processed_rows' => $processed,
+                'valid_rows' => $valid,
+                'warning_rows' => $warning,
+                'error_rows' => $error,
+                'existing_member_rows' => $existing,
+                'new_member_rows' => $new,
+                'nil_contributor_rows' => $nil,
+                'progress_percentage' => 100,
+                'status' => 'awaiting_review',
+                'failure_reason' => null,
+                'completed_at' => now(),
+            ]));
+            $batch->contributionPeriod->update([
+                'status' => 'awaiting_review',
+                'scheduled_members' => count($scheduled) + $new,
+                'existing_members' => count($scheduled),
+                'new_members' => $new,
+                'nil_contributors' => $nil,
+                'updated_by' => $batch->uploaded_by,
+            ]);
+        }, 3);
     }
 
     /*
@@ -1494,8 +1671,28 @@ class ContributionImportValidator
     private function validateExistingMemberIdentity(
         Member $member,
         array $data,
+        array &$errors,
         array &$warnings
     ): void {
+        // Defence in depth: do not rely solely on the matcher to enforce
+        // the authoritative membership number.
+        $uploadedPenad = trim((string) ($data['penad_member_number'] ?? ''));
+        $uploadedReference = trim((string) ($data['pension_reference_number'] ?? ''));
+        $storedPenad = trim((string) ($member->penad_member_number ?? ''));
+
+        foreach ([$uploadedPenad, $uploadedReference] as $identifier) {
+            if ($identifier !== '' && (preg_match('/^0+(?:\.0+)?$/', $identifier) === 1
+                || in_array(strtoupper($identifier), ['N/A', 'NA', 'NULL', '-'], true))) {
+                $errors[] = 'An uploaded PenAd/Pension reference identifier is invalid.';
+            } elseif ($identifier !== '' && $identifier !== $storedPenad) {
+                $errors[] = 'The supplied PenAd/Pension reference identifier does not match the existing membership PenAd number.';
+            }
+        }
+
+        if ($storedPenad === '' || preg_match('/^0+(?:\.0+)?$/', $storedPenad) === 1) {
+            $errors[] = 'The matched membership does not have a valid PenAd Member Number.';
+        }
+
         $excelNationalId =
             Member::normalizeNationalId(
                 $data['national_id'] ?? null
@@ -1509,7 +1706,7 @@ class ContributionImportValidator
             $excelNationalId !==
             $member->national_id_normalized
         ) {
-            $warnings[] =
+            $errors[] =
                 'The National ID on the contribution schedule differs from the National ID stored against the matched member.';
         }
 
@@ -1828,31 +2025,10 @@ class ContributionImportValidator
         |--------------------------------------------------------------------------
         */
 
-        $normalizedNationalId =
-            Member::normalizeNationalId(
-                $data['national_id']
-                ?? null
-            );
-
-        if ($normalizedNationalId) {
-            $nationalIdExists =
-                Member::query()
-                    ->where(
-                        'national_id_normalized',
-                        $normalizedNationalId
-                    )
-                    ->exists();
-
-            if ($nationalIdExists) {
-                $errors[] =
-                    'National ID '
-                    . (
-                        $data['national_id']
-                        ?? ''
-                    )
-                    . ' already belongs to an existing PENERP member.';
-            }
-        }
+        // National ID identifies a person, not a unique pension membership.
+        // A person may hold multiple legitimate memberships. Membership
+        // conflicts are decided by ContributionMemberMatcher, not by a
+        // blanket National ID uniqueness check.
 
         /*
         |--------------------------------------------------------------------------

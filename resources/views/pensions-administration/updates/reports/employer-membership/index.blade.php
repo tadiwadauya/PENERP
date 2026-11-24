@@ -270,6 +270,41 @@ Membership totals, status distribution and nil contributors by employer
 </div>
 
 
+
+{{-- Monthly active and contributing membership --}}
+<div class="card mb-4">
+    <div class="card-body">
+        <h4 class="header-title mb-2">Monthly Active and Contributing Membership</h4>
+        <p class="text-muted mb-3">Select a reporting month to view current active memberships eligible by that month and their contributions. Historical active status is not reconstructed.</p>
+        <div class="row g-3 align-items-end mb-3">
+            <div class="col-md-3"><label class="form-label" for="monthly-report-month">Reporting Month</label><input type="month" id="monthly-report-month" class="form-control" value="{{ now()->format('Y-m') }}"></div>
+            <div class="col-md-6">
+                <label class="form-label" for="monthly-report-employer">Employer</label>
+                <select id="monthly-report-employer" class="form-select">
+                    <option value="">All Employers (Fund Total)</option>
+                    @foreach($reportEmployers as $reportEmployer)
+                        <option value="{{ $reportEmployer->id }}">{{ $reportEmployer->name }} ({{ $reportEmployer->employer_number ?: 'No number' }})</option>
+                    @endforeach
+                </select>
+            </div>
+            <div class="col-md-3"><div class="d-flex gap-2"><button type="button" id="monthly-report-apply" class="btn btn-primary flex-fill">View Report</button><button type="button" id="monthly-report-export" class="btn btn-success flex-fill"><i class="mdi mdi-file-excel-outline me-1"></i>Export Excel</button></div></div>
+        </div>
+        <div id="monthly-report-error" class="alert alert-danger d-none"></div>
+        <div class="row g-3 mb-3">
+            <div class="col-md-3"><div class="card bg-light h-100"><div class="card-body"><p class="text-muted mb-1">Active Members</p><h3 id="monthly-active-total" class="mb-0">—</h3></div></div></div>
+            <div class="col-md-3"><div class="card bg-light h-100"><div class="card-body"><p class="text-muted mb-1">Contributing Members</p><h3 id="monthly-contributing-total" class="mb-0 text-success">—</h3></div></div></div>
+            <div class="col-md-3"><div class="card bg-light h-100"><div class="card-body"><p class="text-muted mb-1">Non-Contributing Members</p><h3 id="monthly-noncontributing-total" class="mb-0">—</h3></div></div></div>
+            <div class="col-md-3"><div class="card bg-light h-100"><div class="card-body"><p class="text-muted mb-1">Contribution Rate</p><h3 id="monthly-rate-total" class="mb-0">—</h3></div></div></div>
+        </div>
+        <div class="table-responsive">
+            <table id="monthly-membership-table" class="table table-bordered table-striped table-hover report-table w-100">
+                <thead><tr><th>PENERP Employer No.</th><th>PenAd Employer No.</th><th>Fundworx Employer No.</th><th>Employer</th><th>Active</th><th>Contributing</th><th>Non-Contributing</th><th>Contribution Rate</th></tr></thead>
+                <tbody></tbody>
+            </table>
+        </div>
+    </div>
+</div>
+
 {{-- =========================================================
      EMPLOYER TABLE
 ========================================================= --}}
@@ -292,6 +327,8 @@ Membership totals, status distribution and nil contributors by employer
 
         </div>
 
+
+        <div id="employer-membership-error" class="alert alert-danger d-none" role="alert"></div>
 
         <div class="table-responsive">
 
@@ -400,7 +437,72 @@ Membership totals, status distribution and nil contributors by employer
 
 $(document).ready(function () {
 
+    const monthlyUrl = @json(route('pensions-administration.updates.reports.employer-membership.data'));
+    const monthlyNumber = new Intl.NumberFormat('en-GB');
+    let appliedMonth = $('#monthly-report-month').val();
+    let appliedEmployer = '';
+    let monthlyTable = null;
+    function initialiseMonthlyTable() {
+    monthlyTable = $('#monthly-membership-table').DataTable({
+        processing: true, serverSide: true, deferRender: true, pageLength: 25, searchDelay: 500,
+        ajax: {
+            url: monthlyUrl, type: 'GET', timeout: 60000,
+            data: function (d) { d.report = 'monthly'; d.month = appliedMonth; d.employer_id = appliedEmployer; },
+            error: function (xhr, status) {
+                $('#monthly-report-error').removeClass('d-none').text(status === 'timeout' ? 'The monthly report timed out.' : 'Unable to load monthly membership data (HTTP ' + (xhr.status || 'network error') + ').');
+            }
+        },
+        columns: [
+            {data: 'employer_number'}, {data: 'penad_employer_number'}, {data: 'fundworx_employer_number'},
+            {data: 'employer_name'}, {data: 'active_members', orderable: false},
+            {data: 'contributing_members', orderable: false}, {data: 'non_contributing_members', orderable: false},
+            {data: 'contribution_rate', orderable: false}
+        ],
+        order: [[3, 'asc']],
+        language: {processing: 'Loading monthly membership...', searchPlaceholder: 'Employer number or name...'}
+    });
+    }
+
+    $('#monthly-report-export').on('click', function () {
+        const month = $('#monthly-report-month').val();
+        if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(month)) {
+            $('#monthly-report-error').removeClass('d-none').text('Select a valid reporting month.');
+            return;
+        }
+        const employer = $('#monthly-report-employer').val() || '';
+        const params = new URLSearchParams({report: 'monthly_export', month: month});
+        if (employer) params.set('employer_id', employer);
+        window.location.href = monthlyUrl + (monthlyUrl.includes('?') ? '&' : '?') + params.toString();
+    });
+
+    $('#monthly-report-apply').on('click', function () {
+        const chosen = $('#monthly-report-month').val();
+        if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(chosen)) { $('#monthly-report-error').removeClass('d-none').text('Select a valid reporting month.'); return; }
+        appliedMonth = chosen;
+        appliedEmployer = $('#monthly-report-employer').val() || '';
+        $('#monthly-report-error').addClass('d-none').text('');
+        $('#monthly-active-total, #monthly-contributing-total, #monthly-noncontributing-total, #monthly-rate-total').text('—');
+        loadMonthlySummary();
+    });
+    function loadMonthlySummary() {
+        $.getJSON(monthlyUrl, {report: 'monthly_summary', month: appliedMonth, employer_id: appliedEmployer})
+            .done(function (data) {
+                $('#monthly-active-total').text(monthlyNumber.format(data.active_members));
+                $('#monthly-contributing-total').text(monthlyNumber.format(data.contributing_members));
+                $('#monthly-noncontributing-total').text(monthlyNumber.format(data.non_contributing_members));
+                $('#monthly-rate-total').text(Number(data.contribution_rate).toFixed(2) + '%');
+            }).fail(function () { $('#monthly-report-error').removeClass('d-none').text('Unable to load monthly membership totals.'); })
+            .always(function () { if (monthlyTable) { monthlyTable.ajax.reload(); } else { initialiseMonthlyTable(); } });
+    }
+    loadMonthlySummary();
+
+
+
     $('#employer-membership-table')
+        .on('preXhr.dt', function () { $('#employer-membership-error').addClass('d-none').text(''); })
+        .on('error.dt', function (e, settings, techNote, message) {
+            $('#employer-membership-error').removeClass('d-none').text('Unable to display employer records: ' + message);
+        })
         .DataTable({
 
             processing:
@@ -442,8 +544,15 @@ $(document).ready(function () {
                         )
                     ),
 
-                type:
-                    'GET'
+                type: 'GET',
+                timeout: 60000,
+                error: function (xhr, textStatus) {
+                    const message = textStatus === 'timeout'
+                        ? 'The employer report request timed out. Please try again or contact ICT.'
+                        : 'Unable to load employer records (HTTP ' + (xhr.status || 'network error') + '). Please check the server logs.';
+                    $('#employer-membership-error').removeClass('d-none').text(message);
+                    $('#employer-membership-table_processing').hide();
+                }
 
             },
 

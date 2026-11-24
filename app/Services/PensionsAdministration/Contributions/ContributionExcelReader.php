@@ -836,15 +836,49 @@ class ContributionExcelReader
                         $rawData[$heading] = $values[$columnIndex] ?? null;
                     }
 
-                    $normalizedData = $this->normalizeRow(
-                        $values,
-                        $columnMap
-                    );
+                    // Detect invalid financial cells before normalisation. Preserve
+                    // the original value in raw_data and record a row-level error.
+                    $financialErrors = [];
+                    $invalidFinancialFields = [];
+                    $safeValues = $values;
+                    foreach ($columnMap as $field => $columnIndex) {
+                        if (!$this->isFinancialField($field)) {
+                            continue;
+                        }
+                        $original = $values[$columnIndex] ?? null;
+                        try {
+                            if ($this->isRateField($field)) {
+                                $this->rateValue($original);
+                            } else {
+                                $this->numberValue($original);
+                            }
+                        } catch (RuntimeException $e) {
+                            $columnLetter = \PhpOffice\PhpSpreadsheet\Cell\Coordinate::stringFromColumnIndex($columnIndex + 1);
+                            $financialErrors[] = sprintf(
+                                'Excel row %d, column %s (%s): invalid financial value %s. Correct the source workbook before posting.',
+                                $rowNumber,
+                                $columnLetter,
+                                str_replace('_', ' ', $field),
+                                (string) $original
+                            );
+                            $invalidFinancialFields[] = $field;
+                            // Only the temporary parsing copy is cleared. This is
+                            // NOT a financial zero; the resulting field is set null.
+                            $safeValues[$columnIndex] = null;
+                        }
+                    }
+
+                    $normalizedData = $this->normalizeRow($safeValues, $columnMap);
+                    foreach ($invalidFinancialFields as $field) {
+                        $normalizedData[$field] = null;
+                    }
 
                     yield [
                         'row_number' => $rowNumber,
                         'raw_data' => $rawData,
                         'normalized_data' => $normalizedData,
+                        'financial_errors' => $financialErrors,
+                        'invalid_financial_fields' => $invalidFinancialFields,
                     ];
 
                     unset($rawData, $normalizedData, $values);
@@ -1808,6 +1842,23 @@ class ContributionExcelReader
     }
 
 
+    private function isRateField(string $field): bool
+    {
+        return $field === 'employee_rate' || $field === 'employer_rate'
+            || str_ends_with($field, '_employee_rate') || str_ends_with($field, '_employer_rate');
+    }
+
+    private function isFinancialField(string $field): bool
+    {
+        return $field === 'basic_pay' || $this->isRateField($field)
+            || str_ends_with($field, '_basic_pay')
+            || str_ends_with($field, '_contribution')
+            || str_ends_with($field, '_avc')
+            || str_ends_with($field, '_arrear')
+            || str_ends_with($field, '_transfer_in')
+            || str_ends_with($field, '_late_interest');
+    }
+
     /*
     |--------------------------------------------------------------------------
     | Get Cell Value
@@ -1943,248 +1994,69 @@ class ContributionExcelReader
     |--------------------------------------------------------------------------
     */
 
-    private function numberValue(
-        mixed $value
-    ): float {
-        if (
-            $value === null
-        ) {
-            return 0.0;
+    private function numberValue(mixed $value): string
+    {
+        if ($value === null || trim((string) $value) === '') {
+            return '0.0000';
         }
 
-
-        if (
-            is_numeric(
-                $value
-            )
-        ) {
-            return (float)
-                $value;
-        }
-
-
-        $clean =
-            trim(
-                (string)
-                $value
-            );
-
-
-        if (
-            $clean === ''
-        ) {
-            return 0.0;
-        }
-
-
-        /*
-        |--------------------------------------------------------------------------
-        | Accounting Negative
-        |--------------------------------------------------------------------------
-        |
-        | (1,000.00) => -1000.00
-        |
-        */
-
-        $negative =
-            str_starts_with(
-                $clean,
-                '('
-            )
-            &&
-            str_ends_with(
-                $clean,
-                ')'
-            );
-
-
-        $clean =
-            str_ireplace(
-                [
-                    ',',
-                    '$',
-                    'ZWG',
-                    'USD',
-                    ' ',
-                    '(',
-                    ')',
-                ],
-                '',
-                $clean
-            );
-
+        $clean = trim((string) $value);
+        $negative = str_starts_with($clean, '(') && str_ends_with($clean, ')');
+        $clean = str_ireplace([',', '$', 'ZWG', 'USD', ' ', '(', ')'], '', $clean);
 
         if ($negative) {
-            $clean =
-                '-'
-                . $clean;
+            $clean = '-' . $clean;
         }
 
-
-        if (
-            !is_numeric(
-                $clean
-            )
-        ) {
-            return 0.0;
+        if (!preg_match('/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/D', $clean)) {
+            throw new RuntimeException('Invalid contribution financial value: ' . (string) $value);
         }
 
+        $amount = (float) $clean;
 
-        return (float)
-            $clean;
+        if (!is_finite($amount) || abs($amount) >= 1.0e15) {
+            throw new RuntimeException('Contribution financial value is outside the supported range: ' . (string) $value);
+        }
+
+        return number_format($amount, 4, '.', '');
     }
-
 
     /*
     |--------------------------------------------------------------------------
     | Contribution Rate
     |--------------------------------------------------------------------------
     |
-    | Normalises rates into percentage points.
-    |
-    | Examples:
-    |
-    | Excel value     Result
-    | -----------     ------
-    | 6               6.00
-    | 6%              6.00
-    | 0.06            6.00
-    | 17.3            17.30
-    | 17.3%           17.30
-    | 0.173           17.30
-    |
-    | This means ContributionImportValidator can always compare against:
-    |
-    | Employee: 5.00 - 6.00
-    | New member: 6.00
-    | Employer: 17.30
+    | Rates are percentage points, stored to six decimal places.
+    | Explicit percentages (e.g. 17.3%) are already percentage points.
+    | Fractional numeric rates (e.g. 0.173) are converted to 17.3.
     |
     */
 
-    private function rateValue(
-        mixed $value
-    ): float {
-        if (
-            $value === null
-        ) {
-            return 0.0;
+    private function rateValue(mixed $value): string
+    {
+        if ($value === null || trim((string) $value) === '') {
+            return '0.000000';
         }
 
+        $clean = trim((string) $value);
+        $containsPercent = str_contains($clean, '%');
+        $clean = str_replace([',', ' ', '%'], '', $clean);
 
-        /*
-        |--------------------------------------------------------------------------
-        | Numeric Excel Percentage
-        |--------------------------------------------------------------------------
-        |
-        | An Excel cell formatted as 6% is normally returned as 0.06.
-        |
-        */
-
-        if (
-            is_numeric(
-                $value
-            )
-        ) {
-            $rate =
-                (float)
-                $value;
-
-
-            if (
-                $rate > 0
-                &&
-                $rate <= 1
-            ) {
-                return round(
-                    $rate
-                    *
-                    100,
-                    6
-                );
-            }
-
-
-            return $rate;
+        if (!preg_match('/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/D', $clean)) {
+            throw new RuntimeException('Invalid contribution rate: ' . (string) $value);
         }
 
+        $rate = (float) $clean;
 
-        $clean =
-            trim(
-                (string)
-                $value
-            );
-
-
-        if (
-            $clean === ''
-        ) {
-            return 0.0;
+        if (!is_finite($rate) || abs($rate) >= 1.0e5) {
+            throw new RuntimeException('Contribution rate is outside the supported range: ' . (string) $value);
         }
 
-
-        /*
-        |--------------------------------------------------------------------------
-        | Explicit Percentage Text
-        |--------------------------------------------------------------------------
-        |
-        | "6%" => 6
-        | "17.3%" => 17.3
-        |
-        */
-
-        $containsPercent =
-            str_contains(
-                $clean,
-                '%'
-            );
-
-
-        $clean =
-            str_ireplace(
-                [
-                    '%',
-                    ',',
-                    ' ',
-                ],
-                '',
-                $clean
-            );
-
-
-        if (
-            !is_numeric(
-                $clean
-            )
-        ) {
-            return 0.0;
+        if (!$containsPercent && $rate > 0 && $rate <= 1) {
+            $rate *= 100;
         }
 
-
-        $rate =
-            (float)
-            $clean;
-
-
-        if ($containsPercent) {
-            return $rate;
-        }
-
-
-        if (
-            $rate > 0
-            &&
-            $rate <= 1
-        ) {
-            return round(
-                $rate
-                *
-                100,
-                6
-            );
-        }
-
-
-        return $rate;
+        return number_format($rate, 6, '.', '');
     }
 
 

@@ -8,383 +8,163 @@ use App\Models\PensionsAdministration\Updates\MemberEmployment;
 
 class ContributionMemberMatcher
 {
-    public function match(
-        Employer $employer,
-        array $data
-    ): array {
-        $matches =
-            [];
+    public function match(Employer $employer, array $data): array
+    {
+        $penadNumber = $this->clean($data['penad_member_number'] ?? null);
+        $pensionReference = $this->clean($data['pension_reference_number'] ?? null);
+        $penerpNumber = $this->clean($data['penerp_member_number'] ?? null);
+        $staffNumber = $this->clean($data['staff_number'] ?? null);
+        $nationalId = Member::normalizeNationalId($data['national_id'] ?? null);
 
+        if ($this->isInvalidIdentifier($penadNumber) || $this->isInvalidIdentifier($pensionReference)) {
+            return $this->conflict(null, 'PenAd/Pension reference number cannot be zero or an invalid placeholder.');
+        }
 
-        /*
-        |--------------------------------------------------------------------------
-        | PenAd Member Number
-        |--------------------------------------------------------------------------
-        |
-        | The pension reference supplied on historical schedules is treated
-        | first as the PenAd reference.
-        |
-        */
+        if ($penadNumber && $pensionReference && $penadNumber !== $pensionReference) {
+            return $this->conflict(null, 'The PenAd Member Number and Pension Reference Number supplied in this row differ. Verify the membership identifiers.');
+        }
 
-        $penadNumber =
-            $this->clean(
-                $data[
-                    'pension_reference_number'
-                ]
-                ?? null
-            );
+        $penadNumber ??= $pensionReference;
 
+        if ($this->isInvalidIdentifier($penerpNumber)) {
+            return $this->conflict(null, 'PENERP Member Number cannot be zero or an invalid placeholder.');
+        }
+
+        $penadMatches = $penadNumber
+            ? Member::query()->where('penad_member_number', $penadNumber)->limit(2)->get()
+            : collect();
+
+        if ($penadMatches->count() > 1) {
+            return $this->conflict(null, 'PenAd Member Number ' . $penadNumber . ' is assigned to more than one membership.');
+        }
+
+        $penadMember = $penadMatches->first();
+
+        $staffMatches = $staffNumber
+            ? MemberEmployment::query()->with('member')->where('employer_id', $employer->id)
+                ->where('staff_number', $staffNumber)->get()
+            : collect();
+
+        $staffMemberIds = $staffMatches->pluck('member_id')->map(fn ($id) => (int) $id)->unique()->values();
+        if ($staffMemberIds->count() > 1) {
+            // A verified PenAd may disambiguate memberships sharing a staff number.
+            // Without that exact membership match, allocation must remain blocked.
+            if (!$penadMember || !$staffMemberIds->contains((int) $penadMember->id)) {
+                return $this->conflict($penadMember, 'Staff number ' . $staffNumber . ' identifies multiple memberships under this employer. A matching PenAd Member Number is required.');
+            }
+            $staffMember = $penadMember;
+        } else {
+            $staffMember = $staffMatches->first()?->member;
+        }
+
+        // Some legacy schedules repeat the PenAd number in the PENERP column.
+        $penerpMember = null;
+        if ($penerpNumber && $penerpNumber !== $penadNumber) {
+            $penerpMatches = Member::query()->where('member_number', $penerpNumber)->limit(2)->get();
+            if ($penerpMatches->count() > 1) {
+                return $this->conflict($penadMember, 'PENERP Member Number ' . $penerpNumber . ' is assigned to more than one membership.');
+            }
+            $penerpMember = $penerpMatches->first();
+        }
 
         if ($penadNumber) {
+            if (!$penadMember) {
+                if ($staffMember || $penerpMember) {
+                    return $this->conflict(null, 'PenAd Member Number ' . $penadNumber . ' is not registered, but another identifier identifies an existing membership. Verify the PenAd number.');
+                }
 
-            $member =
-                Member::query()
-                    ->where(
-                        'penad_member_number',
-                        $penadNumber
-                    )
-                    ->first();
-
-
-            if ($member) {
-                $matches[
-                    'penad_number'
-                ] =
-                    $member;
-            }
-        }
-
-
-        /*
-        |--------------------------------------------------------------------------
-        | PENERP Member Number
-        |--------------------------------------------------------------------------
-        */
-
-        $penerpNumber =
-            $this->clean(
-                $data[
-                    'penerp_member_number'
-                ]
-                ??
-                $data[
-                    'pension_reference_number'
-                ]
-                ??
-                null
-            );
-
-
-        if ($penerpNumber) {
-
-            $member =
-                Member::query()
-                    ->where(
-                        'member_number',
-                        $penerpNumber
-                    )
-                    ->first();
-
-
-            if ($member) {
-                $matches[
-                    'penerp_number'
-                ] =
-                    $member;
-            }
-        }
-
-
-        /*
-        |--------------------------------------------------------------------------
-        | Staff Number + Employer
-        |--------------------------------------------------------------------------
-        |
-        | Staff number is NOT globally unique.
-        |
-        */
-
-        $staffNumber =
-            $this->clean(
-                $data[
-                    'staff_number'
-                ]
-                ?? null
-            );
-
-
-        if ($staffNumber) {
-
-            $employments =
-                MemberEmployment::query()
-                    ->with(
-                        'member'
-                    )
-                    ->where(
-                        'employer_id',
-                        $employer->id
-                    )
-                    ->where(
-                        'staff_number',
-                        $staffNumber
-                    )
-                    ->where(
-                        'is_current',
-                        true
-                    )
-                    ->get();
-
-
-            if (
-                $employments->count()
-                > 1
-            ) {
-                return [
-                    'member' =>
-                        null,
-
-                    'match_type' =>
-                        'conflict',
-
-                    'conflict' =>
-                        true,
-
-                    'message' =>
-                        'Staff number '
-                        . $staffNumber
-                        . ' is assigned to more than one current member under this employer.',
-                ];
+                return $this->newMember();
             }
 
-
-            if (
-                $employments->count()
-                ===
-                1
-                &&
-                $employments
-                    ->first()
-                    ->member
-            ) {
-                $matches[
-                    'staff_number'
-                ] =
-                    $employments
-                        ->first()
-                        ->member;
-            }
-        }
-
-
-        /*
-        |--------------------------------------------------------------------------
-        | National ID
-        |--------------------------------------------------------------------------
-        */
-
-        $normalizedNationalId =
-            Member::normalizeNationalId(
-                $data[
-                    'national_id'
-                ]
-                ?? null
-            );
-
-
-        if ($normalizedNationalId) {
-
-            $members =
-                Member::query()
-                    ->where(
-                        'national_id_normalized',
-                        $normalizedNationalId
-                    )
-                    ->get();
-
-
-            if (
-                $members->count()
-                > 1
-            ) {
-                return [
-                    'member' =>
-                        null,
-
-                    'match_type' =>
-                        'conflict',
-
-                    'conflict' =>
-                        true,
-
-                    'message' =>
-                        'National ID '
-                        . (
-                            $data[
-                                'national_id'
-                            ]
-                            ?? ''
-                        )
-                        . ' is linked to more than one member.',
-                ];
+            if ($staffMember && (int) $staffMember->id !== (int) $penadMember->id) {
+                return $this->conflict($penadMember, 'PenAd Member Number ' . $penadNumber . ' and staff number ' . $staffNumber . ' identify different memberships under this employer.');
             }
 
-
-            if (
-                $members->count()
-                ===
-                1
-            ) {
-                $matches[
-                    'national_id'
-                ] =
-                    $members->first();
+            if ($penerpMember && (int) $penerpMember->id !== (int) $penadMember->id) {
+                return $this->conflict($penadMember, 'PenAd Member Number and PENERP Member Number identify different memberships.');
             }
-        }
 
-
-        /*
-        |--------------------------------------------------------------------------
-        | No Match
-        |--------------------------------------------------------------------------
-        */
-
-        if (
-            empty(
-                $matches
-            )
-        ) {
-            return [
-                'member' =>
-                    null,
-
-                'match_type' =>
-                    'new_member',
-
-                'conflict' =>
-                    false,
-
-                'message' =>
-                    null,
-            ];
-        }
-
-
-        /*
-        |--------------------------------------------------------------------------
-        | Identifier Conflict Check
-        |--------------------------------------------------------------------------
-        |
-        | If PenAd points to Member A while National ID points to Member B,
-        | we must stop and require review.
-        |
-        */
-
-        $uniqueMemberIds =
-            collect(
-                $matches
-            )
-                ->pluck(
-                    'id'
-                )
-                ->unique()
-                ->values();
-
-
-        if (
-            $uniqueMemberIds->count()
-            > 1
-        ) {
-            return [
-                'member' =>
-                    null,
-
-                'match_type' =>
-                    'conflict',
-
-                'conflict' =>
-                    true,
-
-                'message' =>
-                    'Member identifiers conflict. Member number, staff number and/or National ID point to different existing members.',
-            ];
-        }
-
-
-        /*
-        |--------------------------------------------------------------------------
-        | Priority
-        |--------------------------------------------------------------------------
-        */
-
-        foreach (
-            [
-                'penad_number',
-                'penerp_number',
-                'staff_number',
-                'national_id',
-            ]
-            as $type
-        ) {
-
-            if (
-                isset(
-                    $matches[
-                        $type
-                    ]
-                )
-            ) {
-                return [
-                    'member' =>
-                        $matches[
-                            $type
-                        ],
-
-                    'match_type' =>
-                        $type,
-
-                    'conflict' =>
-                        false,
-
-                    'message' =>
-                        null,
-                ];
+            if (!MemberEmployment::query()->where('member_id', $penadMember->id)->where('employer_id', $employer->id)->exists()) {
+                return $this->conflict($penadMember, 'PenAd Member Number ' . $penadNumber . ' has no employment relationship with the selected employer.');
             }
+
+            if ($this->nationalIdConflicts($penadMember, $nationalId)) {
+                return $this->conflict($penadMember, 'National ID differs from the National ID recorded for PenAd Member Number ' . $penadNumber . '.');
+            }
+
+            return $this->matched($penadMember, 'penad_number');
         }
 
+        // Option B: a blank PenAd is acceptable only when employer + staff
+        // number and National ID independently verify the same membership.
+        if ($staffMember) {
+            if (!$nationalId) {
+                return $this->conflict($staffMember, 'PenAd is blank and National ID is missing. Both staff number and National ID are required for fallback matching.');
+            }
 
-        return [
-            'member' =>
-                null,
+            $storedNationalId = $this->storedNationalId($staffMember);
+            if (!$storedNationalId || $storedNationalId !== $nationalId) {
+                return $this->conflict($staffMember, 'PenAd is blank and the National ID does not agree with the membership identified by employer and staff number.');
+            }
 
-            'match_type' =>
-                'new_member',
+            if ($penerpMember && (int) $penerpMember->id !== (int) $staffMember->id) {
+                return $this->conflict($staffMember, 'PENERP Member Number identifies a different membership from employer and staff number.');
+            }
 
-            'conflict' =>
-                false,
+            if (!$this->clean($staffMember->penad_member_number) || $this->isInvalidIdentifier($this->clean($staffMember->penad_member_number))) {
+                return $this->conflict($staffMember, 'The existing membership has no valid PenAd Member Number. Correct the membership record before posting.');
+            }
 
-            'message' =>
-                null,
-        ];
+            return $this->matched($staffMember, 'staff_number_national_id');
+        }
+
+        if ($penerpMember) {
+            return $this->conflict($penerpMember, 'PenAd is blank and the PENERP identifier identifies a member, but employer + staff number + National ID verification has not succeeded.');
+        }
+
+        // No existing membership was identified. The validator must still
+        // enforce all mandatory fields and duplicate checks for new members.
+        return $this->newMember();
     }
 
+    private function nationalIdConflicts(Member $member, ?string $nationalId): bool
+    {
+        $stored = $this->storedNationalId($member);
+        return $nationalId !== null && $stored !== null && $nationalId !== $stored;
+    }
 
-    private function clean(
-        mixed $value
-    ): ?string {
-        if (
-            $value === null
-            ||
-            trim(
-                (string) $value
-            )
-            === ''
-        ) {
+    private function storedNationalId(Member $member): ?string
+    {
+        return Member::normalizeNationalId($member->national_id_normalized ?: $member->national_id);
+    }
+
+    private function matched(Member $member, string $matchType): array
+    {
+        return ['member' => $member, 'match_type' => $matchType, 'conflict' => false, 'message' => null];
+    }
+
+    private function newMember(): array
+    {
+        return ['member' => null, 'match_type' => 'new_member', 'conflict' => false, 'message' => null];
+    }
+
+    private function conflict(?Member $member, string $message): array
+    {
+        return ['member' => $member, 'match_type' => 'conflict', 'conflict' => true, 'message' => $message];
+    }
+
+    private function isInvalidIdentifier(?string $value): bool
+    {
+        return $value !== null && (preg_match('/^0+(?:\.0+)?$/', $value) === 1 || in_array(strtoupper($value), ['N/A', 'NA', 'NULL', '-'], true));
+    }
+
+    private function clean(mixed $value): ?string
+    {
+        if ($value === null) {
             return null;
         }
 
-
-        return trim(
-            (string) $value
-        );
+        $value = trim((string) $value);
+        return $value === '' ? null : $value;
     }
 }

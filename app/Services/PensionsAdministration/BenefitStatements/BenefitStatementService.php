@@ -12,6 +12,7 @@ class BenefitStatementService
 {
     public function __construct(
         private readonly BenefitStatementContributionService $contributions,
+        private readonly BenefitStatementInterestService $interest,
         private readonly BenefitStatementRetirementService $retirement,
         private readonly BenefitStatementDeathService $death,
         private readonly BenefitSettingResolver $settings
@@ -73,10 +74,16 @@ class BenefitStatementService
             $serviceMonths
         );
 
+        $interestData=$this->interest->calculate(
+            $contributionData['employee_principal_by_month'],
+            $statementDate
+        );
+
         $withdrawal=$this->withdrawalBenefit(
             $statementDate,
             $serviceMonths,
-            $contributionData
+            $contributionData,
+            $interestData
         );
 
         /*
@@ -150,6 +157,7 @@ class BenefitStatementService
             ],
 
             'withdrawal_benefit'=>$withdrawal,
+            'employee_interest_calculation'=>$interestData,
             'pension_benefit'=>$retirementData,
             'death_benefit'=>$death,
             'accumulated_interest_in_fund'=>$accumulatedInterest,
@@ -181,19 +189,30 @@ class BenefitStatementService
         }
 
         $joined=Carbon::parse($member->date_joined_fund)->startOfDay();
-
-        $end=$member->exit_date && Carbon::parse($member->exit_date)->lte($statementDate)
+        $end=$member->exit_date && Carbon::parse($member->exit_date)->startOfDay()->lte($statementDate)
             ? Carbon::parse($member->exit_date)->startOfDay()
             : $statementDate->copy()->startOfDay();
 
-        if ($statementDate->lt($joined) || $end->lte($joined)) {
+        if ($end->lte($joined)) {
             return 0;
         }
 
-        return (int)floor($joined->diffInMonths($end));
+        // Match Excel: 12*DATEDIF(joined,end,"Y")
+        // + ROUND((end-EDATE(joined,12*completedYears))/30.44,0).
+        // The no-overflow addition mirrors EDATE for 29 February dates.
+        $completedYears=$end->year-$joined->year;
+        if ($joined->copy()->addYearsNoOverflow($completedYears)->gt($end)) {
+            $completedYears--;
+        }
+
+        $anniversary=$joined->copy()->addYearsNoOverflow($completedYears);
+        $remainingDays=(int)$anniversary->diffInDays($end);
+        $roundedMonths=(int)round($remainingDays/30.44,0,PHP_ROUND_HALF_UP);
+
+        return ($completedYears*12)+$roundedMonths;
     }
 
-    private function withdrawalBenefit(Carbon $statementDate,int $serviceMonths,array $contributionData): array
+    private function withdrawalBenefit(Carbon $statementDate,int $serviceMonths,array $contributionData,array $interestData): array
     {
         $closing=$contributionData['closing_balance'];
 
@@ -250,7 +269,7 @@ class BenefitStatementService
             | This remains the withdrawal-statement interest field.
             | Do not use it for Death Benefit interest.
             */
-            'interest_earned_on_employee_contributions_during_period'=>0.0,
+            'interest_earned_on_employee_contributions_during_period'=>$interestData['interest_earned_during_year'],
 
             'accumulated_additional_contributions_plus_interest'=>0.0,
 

@@ -27,23 +27,7 @@
     'pensions-administration.partials.navigation'
 )
 
-@if(session('success'))
 
-    <div
-        class="alert alert-success alert-dismissible fade show"
-    >
-
-        {{ session('success') }}
-
-        <button
-            type="button"
-            class="btn-close"
-            data-bs-dismiss="alert"
-        ></button>
-
-    </div>
-
-@endif
 
 
 
@@ -300,8 +284,15 @@
 
                 <strong>
                     {{
-                        $member->marital_status
-                        ?? '-'
+                        match (strtolower(trim((string) ($member->marital_status ?? '')))) {
+                            '1', 'unknown' => 'Unknown',
+                            '2', 'single' => 'Single',
+                            '3', 'married' => 'Married',
+                            '4', 'divorced' => 'Divorced',
+                            '5', 'widowed', 'widow', 'widower' => 'Widowed',
+                            '' => 'Not recorded',
+                            default => ucfirst(trim((string) $member->marital_status)),
+                        }
                     }}
                 </strong>
 

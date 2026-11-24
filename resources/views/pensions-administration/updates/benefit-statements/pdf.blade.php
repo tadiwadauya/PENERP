@@ -9,7 +9,8 @@
     body { font-family: DejaVu Sans, sans-serif; color: #171717; font-size: 9px; margin: 0; }
     .page { page-break-after: always; }
     .page:last-child { page-break-after: auto; }
-    .masthead { border-bottom: 2px solid #32246f; padding-bottom: 5px; margin-bottom: 11px; color: #32246f; }
+    .masthead { padding-bottom: 5px; margin-bottom: 11px; }
+    .masthead-logo { width: 390px; height: auto; display: block; }
     .masthead-title { font-size: 20px; font-weight: bold; letter-spacing: .4px; }
     .masthead-meta { color: #333; font-size: 8px; padding-top: 3px; }
     .statement-heading { text-align: center; font-size: 13px; font-weight: bold; margin-bottom: 12px; }
@@ -44,6 +45,7 @@
     .legal { font-size: 11px; line-height: 1.65; }
     .legal h2 { font-size: 15px; text-align: center; margin: 23px 0; }
     .legal h3 { font-size: 12px; margin: 16px 0 4px; }
+    .legal .subpoint { margin-left: 18px; }
     .legal p { margin: 4px 0 9px; }
     .legal .footer { margin-top: 30px; border-top: 1px solid #aaa; padding-top: 12px; }
     .draft { color: #7d4400; font-size: 8px; }
@@ -56,9 +58,14 @@
     $aif=$statement['accumulated_interest_in_fund']; $history=$statement['contribution_history'];
     $money=fn($v)=>number_format((float)($v??0),2); $currency=$statement['currency'];
     $date=fn($v)=>$v ? \Carbon\Carbon::parse($v)->format('d-M-Y') : '-';
+    $maritalStatusMap=['1'=>'Unknown','2'=>'Single','3'=>'Married','4'=>'Divorced','5'=>'Widowed'];
+    $rawMaritalStatus=trim((string)($pd['marital_status']??''));
+    $maritalStatus=$rawMaritalStatus==='' ? 'Not recorded' : ($maritalStatusMap[$rawMaritalStatus]??ucfirst(strtolower($rawMaritalStatus)));
+    $letterheadPath=public_path('images/lapf-letterhead.png');
+    $letterheadData=is_file($letterheadPath) ? 'data:image/png;base64,'.base64_encode(file_get_contents($letterheadPath)) : null;
 @endphp
 <div class="page">
-    <div class="masthead"><div class="masthead-title">LOCAL AUTHORITIES PENSION FUND</div><div class="masthead-meta">Benefit Statement • {{ $statement['statement_date']->format('d/m/Y') }}</div></div>
+    <div class="masthead">@if($letterheadData)<img class="masthead-logo" src="{{ $letterheadData }}" alt="Local Authorities Pension Fund">@endif</div>
     <div class="statement-heading">Benefit Statement as at {{ $statement['statement_date']->format('d/m/Y') }}</div>
     <table class="columns"><tr>
         <td class="col-left">
@@ -76,7 +83,7 @@
             <div class="section"><div class="section-title">A. PERSONAL DETAILS</div><table>
                 <tr><td>GENDER</td><td>{{ $pd['gender']??'-' }}</td></tr>
                 <tr><td>DATE OF BIRTH</td><td>{{ $date($pd['date_of_birth']??null) }}</td></tr>
-                <tr><td>MARITAL STATUS</td><td>{{ $pd['marital_status']??'-' }}</td></tr>
+                <tr><td>MARITAL STATUS</td><td>{{ $maritalStatus }}</td></tr>
                 <tr><td>DATE JOINED FUND</td><td>{{ $date($pd['date_joined_fund']??null) }}</td></tr>
                 <tr><td>PENSIONABLE SERVICE TO DATE (months)</td><td>{{ $pd['pensionable_service_months']??0 }}</td></tr>
                 <tr><td>NORMAL RETIREMENT DATE</td><td>{{ $date($pd['normal_retirement_date']??null) }}</td></tr>
@@ -116,7 +123,7 @@
             </tbody></table>
             <div class="notes">
                 <p class="note-heading">NOTES</p>
-                <p><b>PERSONAL DETAILS:-</b>These are your particulars as indicated on the Notification of Membership form JF.2.</p>
+                <p><b>A. PERSONAL DETAILS:-</b>These are your particulars as indicated on the Notification of Membership form JF.2.</p>
                 <p><b>Normal Retirement Date (NRD):-</b>Member's retirement date on attainment of 60 years.</p>
                 <p><b>Projected Replacement Ratio:-</b>Shows the level of pension at retirement relative to pensionable emoluments.</p>
                 <p>Formula: The Fund's Retirement Accrual Rate X Projected Pensionable Service to NRD (years)</p>
@@ -132,20 +139,19 @@
     </tr></table>
 </div>
 <div class="page legal">
-    <div class="masthead"><div class="masthead-title">LOCAL AUTHORITIES PENSION FUND</div><div class="masthead-meta">Benefit Statement as at {{ $statement['statement_date']->format('d/m/Y') }}</div></div>
+    <div class="masthead">@if($letterheadData)<img class="masthead-logo" src="{{ $letterheadData }}" alt="Local Authorities Pension Fund">@endif</div>
     <h2>PENSIONS BENEFIT TAX AND LEGISLATIVE PROVISIONS</h2>
     <p>The various benefit payments from the Fund are subject to the following tax and legislative provisions :-</p>
-    <h3>On Withdrawal from the Fund</h3>
+    <h3>a. On Withdrawal from the Fund</h3>
     <p>The withdrawal amount is subject to tax unless the benefit is transferred to a registered insurance company to purchase an annuity or member elects for a deferred pension. If the benefit is taxable, the Fund only pays the benefit on receipt of a tax directive from the Zimbabwe Revenue Authority (ZIMRA). It should be noted that, where a member elects for an Accumulated Interest In the Fund, the benefit is not payable in cash but utilized to purchase a retirement annuity policy which will provide a pension for the member on attainment of at least age 55 years.</p>
-    <h3>In the Event of a Death of a Member</h3>
-    <p>Any lump sum payable to the member's dependants is tax free, and</p>
-    <p>Any monthly pension payable to the member's spouse below 55 years is taxable as income.</p>
-    <h3>On Retiring from the Fund</h3>
-    <p>A member may commute up to one-third of his/her pension which is tax free and;</p>
-    <p>Any monthly pension for members below 55 years is taxable as income</p>
-    <p>Should a member be eligible and make an election for full commutation of his/her pension, the full commutation benefit is taxable as income.</p>
-    <p>The Fund will only pay the benefit upon receipt of a tax directive from ZIMRA.</p>
-    <p>Your queries regarding this Benefit Statement should be directed to the Pensions Administration Executive at the address</p>
+    <h3>b. In the Event of a Death of a Member</h3>
+    <p class="subpoint">i) Any lump sum payable to the member's dependants is tax free, and</p>
+    <p class="subpoint">ii) Any monthly pension payable to the member's spouse below 55 years is taxable as income.</p>
+    <h3>c. On Retiring from the Fund</h3>
+    <p class="subpoint">i) A member may commute up to one-third of his/her pension which is tax free and;</p>
+    <p class="subpoint">ii) Any monthly pension for members below 55 years is taxable as income</p>
+    <p class="subpoint">iii) Should a member be eligible and make an election for full commutation of his/her pension, the full commutation benefit is taxable as income. The Fund will only pay the benefit upon receipt of a tax directive from ZIMRA.</p>
+    <p><strong>Your queries regarding this Benefit Statement should be directed to the Pensions Administration Executive at the address above.</strong></p>
 </div>
 </body>
 </html>

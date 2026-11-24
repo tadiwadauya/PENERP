@@ -5,6 +5,8 @@ namespace App\Services\PensionsAdministration\Contributions;
 use App\Models\PensionsAdministration\Contributions\ContributionImportBatch;
 use App\Models\PensionsAdministration\Contributions\ContributionImportRow;
 use App\Models\PensionsAdministration\Contributions\ContributionPeriodMemberStatus;
+use App\Models\PensionsAdministration\Updates\Member;
+use App\Models\PensionsAdministration\Updates\MemberEmployment;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Schema;
@@ -42,7 +44,8 @@ class ContributionPostingService
 
 
     public function __construct(
-        private readonly ContributionNewMemberService $newMemberService
+        private readonly ContributionNewMemberService $newMemberService,
+        private readonly ContributionMemberMatcher $memberMatcher
     ) {
     }
 
@@ -67,6 +70,7 @@ class ContributionPostingService
             ContributionImportBatch::query()
                 ->with([
                     'contributionPeriod',
+                    'employer',
                 ])
                 ->findOrFail(
                     $batch->id
@@ -242,6 +246,10 @@ class ContributionPostingService
                     ?? null
             );
 
+
+        // MC-001: December 2025 is the opening month. Earlier months are exempt.
+        // Pre-flight validation provides an immediate, readable error.
+        $this->assertPreviousMonthPosted($batch, $periodYear, $periodMonth);
 
         /*
         |--------------------------------------------------------------------------
@@ -473,6 +481,7 @@ class ContributionPostingService
                         ContributionImportBatch::query()
                             ->with([
                                 'contributionPeriod',
+                    'employer',
                             ])
                             ->where(
                                 'id',
@@ -481,6 +490,17 @@ class ContributionPostingService
                             ->lockForUpdate()
                             ->firstOrFail();
 
+
+                    // Serialize posting for this employer. The same employer row is
+                    // locked for every currency and contribution month.
+                    DB::table('employers')
+                        ->where('id', $lockedBatch->employer_id)
+                        ->lockForUpdate()
+                        ->first();
+
+                    // Recheck under the employer lock to prevent concurrent
+                    // posting of later months before earlier months complete.
+                    $this->assertPreviousMonthPosted($lockedBatch, $periodYear, $periodMonth);
 
                     /*
                     |--------------------------------------------------------------------------
@@ -609,18 +629,9 @@ class ContributionPostingService
                                     |--------------------------------------------------------------------------
                                     */
 
-                                    if (
-                                        $row->validation_status
-                                        ===
-                                        'error'
-                                    ) {
-                                        throw new RuntimeException(
-                                            'Contribution Excel row '
-                                            . $row->row_number
-                                            . ' contains a validation error.'
-                                        );
+                                    if ($row->validation_status !== 'valid') {
+                                        throw new RuntimeException('Excel row ' . $row->row_number . ' is not valid for posting.');
                                     }
-
 
                                     /*
                                     |--------------------------------------------------------------------------
@@ -631,6 +642,39 @@ class ContributionPostingService
                                     $memberId =
                                         $row->matched_member_id;
 
+
+                                    $identityData = $row->normalized_data ?? [];
+                                    if (!is_array($identityData) || !$lockedBatch->employer) {
+                                        throw new RuntimeException('Excel row ' . $row->row_number . ': identity data or employer is missing.');
+                                    }
+
+                                    if ($row->is_new_member) {
+                                        if ($memberId && !$row->member_created) {
+                                            throw new RuntimeException('Excel row ' . $row->row_number . ': proposed new member already has an unexpected matched member.');
+                                        }
+                                        if (!$row->member_created) {
+                                            $identityMatch = $this->memberMatcher->match($lockedBatch->employer, $identityData);
+                                            if ($identityMatch['conflict'] || $identityMatch['match_type'] !== 'new_member') {
+                                                throw new RuntimeException('Excel row ' . $row->row_number . ': new-member identity must be reviewed before posting. ' . ($identityMatch['message'] ?? 'An existing membership may already match.'));
+                                            }
+                                        } else {
+                                            if (!$row->created_member_id || (int) $memberId !== (int) $row->created_member_id) {
+                                                throw new RuntimeException('Excel row ' . $row->row_number . ': created-member linkage is inconsistent.');
+                                            }
+                                            $createdMember = Member::query()->find($memberId);
+                                            if (!$createdMember || !MemberEmployment::query()->where('member_id', $memberId)->where('employer_id', $lockedBatch->employer_id)->exists()) {
+                                                throw new RuntimeException('Excel row ' . $row->row_number . ': created membership is missing or belongs to another employer.');
+                                            }
+                                        }
+                                    } else {
+                                        if (!$memberId) {
+                                            throw new RuntimeException('Excel row ' . $row->row_number . ': existing membership is not linked.');
+                                        }
+                                        $identityMatch = $this->memberMatcher->match($lockedBatch->employer, $identityData);
+                                        if ($identityMatch['conflict'] || !$identityMatch['member'] || (int) $identityMatch['member']->id !== (int) $memberId) {
+                                            throw new RuntimeException('Excel row ' . $row->row_number . ': stored membership no longer passes identity verification. ' . ($identityMatch['message'] ?? 'Member identifiers differ.'));
+                                        }
+                                    }
 
                                     /*
                                     |--------------------------------------------------------------------------
@@ -723,6 +767,13 @@ class ContributionPostingService
                                             null
                                         );
 
+
+                                    $storedMember = Member::query()->findOrFail($memberId);
+                                    $storedPenad = $this->stringValue($storedMember->penad_member_number);
+                                    if (!$storedPenad || preg_match('/^0+(?:\.0+)?$/', $storedPenad)) {
+                                        throw new RuntimeException('Excel row ' . $row->row_number . ': membership has no valid PenAd identifier.');
+                                    }
+                                    $penadMemberNumber = $storedPenad;
 
                                     $fundworxMemberNumber =
                                         $this->stringValue(
@@ -1687,10 +1738,16 @@ class ContributionPostingService
                     |--------------------------------------------------------------------------
                     */
 
-                    if (
-                        $lockedBatch
-                            ->contributionPeriod
-                    ) {
+                    $otherOutstandingBatches = ContributionImportBatch::query()
+                        ->where('employer_id', $lockedBatch->employer_id)
+                        ->where('contribution_period_id', $lockedBatch->contribution_period_id)
+                        ->where('id', '!=', $lockedBatch->id)
+                        ->where(function ($query) {
+                            $query->where('status', '!=', 'posted')->orWhereNull('posted_at');
+                        })
+                        ->exists();
+
+                    if (!$otherOutstandingBatches && $lockedBatch->contributionPeriod) {
                         $lockedBatch
                             ->contributionPeriod
                             ->update([
@@ -1765,6 +1822,61 @@ class ContributionPostingService
         }
     }
 
+
+    /**
+     * MC-001: From January 2026 onward, the immediately preceding month
+     * must be completely posted for this employer. December 2025 is the
+     * authorised opening period and does not require November 2025.
+     *
+     * A previous month is complete only if it has at least one batch and
+     * every existing batch is posted with a non-null posted_at timestamp.
+     * This also prevents an outstanding USD/ZWG batch being overlooked.
+     */
+    private function assertPreviousMonthPosted(
+        ContributionImportBatch $batch,
+        int $year,
+        int $month
+    ): void {
+        $current = Carbon::create($year, $month, 1)->startOfMonth();
+        if ($current->lessThanOrEqualTo(Carbon::create(2025, 12, 1))) {
+            return;
+        }
+
+        $previous = $current->copy()->subMonth();
+        $previousPeriodIds = DB::table('contribution_periods')
+            ->where('period_year', $previous->year)
+            ->where('period_month', $previous->month)
+            ->pluck('id');
+
+        $previousBatches = ContributionImportBatch::query()
+            ->where('employer_id', $batch->employer_id)
+            ->whereIn('contribution_period_id', $previousPeriodIds)
+            ->get(['id', 'status', 'posted_at', 'currency_code']);
+
+        $employerName = $batch->employer?->name ?? 'Employer ' . $batch->employer_id;
+        $previousLabel = $previous->format('F Y');
+        $currentLabel = $current->format('F Y');
+
+        if ($previousBatches->isEmpty()) {
+            throw new RuntimeException(
+                "Cannot post {$currentLabel} for {$employerName}: {$previousLabel} "
+                . 'has no contribution batch. Upload, validate, approve and post the previous month first.'
+            );
+        }
+
+        $outstanding = $previousBatches->filter(
+            fn ($previousBatch) => $previousBatch->status !== 'posted' || !$previousBatch->posted_at
+        );
+
+        if ($outstanding->isNotEmpty()) {
+            $currencies = $outstanding->pluck('currency_code')->filter()->unique()->implode(', ');
+            throw new RuntimeException(
+                "Cannot post {$currentLabel} for {$employerName}: {$previousLabel} "
+                . 'is not fully posted.'
+                . ($currencies !== '' ? " Outstanding currency batch(es): {$currencies}." : '')
+            );
+        }
+    }
 
     /*
     |--------------------------------------------------------------------------
@@ -1851,7 +1963,7 @@ class ContributionPostingService
         string $specificKey,
         string $genericKey,
         bool $useGeneric
-    ): float {
+    ): ?string {
         /*
         |--------------------------------------------------------------------------
         | Specific Currency Field
@@ -1876,10 +1988,7 @@ class ContributionPostingService
             !==
             ''
         ) {
-            return (float)
-                $data[
-                    $specificKey
-                ];
+            return $this->decimalValue($data[$specificKey]);
         }
 
 
@@ -1909,14 +2018,20 @@ class ContributionPostingService
             !==
             ''
         ) {
-            return (float)
-                $data[
-                    $genericKey
-                ];
+            return $this->decimalValue($data[$genericKey]);
         }
 
 
-        return 0.0;
+        return null;
+    }
+
+    private function decimalValue(mixed $value): string
+    {
+        $value = trim((string) $value);
+        if (!preg_match('/^-?\d+(?:\.\d{1,4})?$/', $value)) {
+            throw new RuntimeException('Invalid financial value or more than four decimal places: ' . $value);
+        }
+        return $value;
     }
 
 

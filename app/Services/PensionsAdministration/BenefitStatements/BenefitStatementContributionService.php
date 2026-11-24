@@ -46,6 +46,7 @@ class BenefitStatementContributionService
         $yearTotals = $this->zeroBalance();
         $closingBalance = $this->zeroBalance();
         $salaryByContributionMonth = [];
+        $employeePrincipalByMonth = [];
 
         foreach ($records as $record) {
             $year = (int) $record->period_year;
@@ -56,6 +57,11 @@ class BenefitStatementContributionService
             }
 
             $values = $this->resolveZwgValues($record, $availableColumns);
+            $periodKey = sprintf('%04d-%02d', $year, $month);
+            $employeePrincipalByMonth[$periodKey] = ($employeePrincipalByMonth[$periodKey] ?? 0.0)
+                + (float) $values['employee_contribution']
+                + (float) $values['employee_arrear']
+                + (float) $values['employee_transfer_in'];
 
             // Opening balance includes contributions before the statement year.
             if ($year < $statementYear) {
@@ -76,6 +82,7 @@ class BenefitStatementContributionService
         }
 
         ksort($salaryByContributionMonth);
+        ksort($employeePrincipalByMonth);
 
         /*
         |--------------------------------------------------------------------------
@@ -121,6 +128,7 @@ class BenefitStatementContributionService
             'salary_months_used' => array_keys($lastThreeContributionMonths),
             'salary_values_used' => array_values($lastThreeContributionMonths),
 
+            'employee_principal_by_month' => $employeePrincipalByMonth,
             'record_count' => $records->count(),
         ];
     }

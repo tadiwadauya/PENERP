@@ -4,6 +4,7 @@ namespace App\Services\PensionsAdministration\Contributions;
 
 use App\Models\PensionsAdministration\Contributions\ContributionImportRow;
 use App\Models\PensionsAdministration\Updates\Member;
+use App\Models\PensionsAdministration\Updates\Employer;
 use App\Models\PensionsAdministration\Updates\MemberEmployment;
 use App\Services\PensionsAdministration\Updates\MemberNumberGeneratorService;
 use Carbon\Carbon;
@@ -103,6 +104,19 @@ class ContributionNewMemberService
         $data =
             $row->normalized_data
             ?? [];
+
+        if ($row->validation_status !== 'valid') {
+            throw new RuntimeException('Only a valid staging row can create a new member.');
+        }
+
+        // New memberships receive a generated PENERP number, also assigned as PenAd.
+        // Never silently replace a PenAd identifier supplied by the employer.
+        foreach (['penad_member_number', 'pension_reference_number', 'penerp_member_number'] as $identifier) {
+            $supplied = $this->nullableString($data[$identifier] ?? null);
+            if ($supplied !== null) {
+                throw new RuntimeException('Excel row ' . $row->row_number . ': proposed new members must not supply an existing membership identifier. Review the identifier before generating a new number.');
+            }
+        }
 
         /*
         |--------------------------------------------------------------------------
@@ -352,29 +366,8 @@ class ContributionNewMemberService
             );
         }
 
-        /*
-        |--------------------------------------------------------------------------
-        | National ID Duplicate Check
-        |--------------------------------------------------------------------------
-        */
-
-        $nationalIdExists =
-            Member::query()
-                ->where(
-                    'national_id_normalized',
-                    $normalizedNationalId
-                )
-                ->exists();
-
-        if ($nationalIdExists) {
-            throw new RuntimeException(
-                'Excel row '
-                . $row->row_number
-                . ': National ID '
-                . $nationalId
-                . ' already belongs to an existing member.'
-            );
-        }
+        // National ID is a person identifier, not a unique membership identifier.
+        // A person may have separate legitimate PenAd memberships.
 
        /*
 |--------------------------------------------------------------------------
@@ -442,6 +435,10 @@ if (!$postingUserId) {
                         ->lockForUpdate()
                         ->firstOrFail();
 
+                if (!$lockedRow->is_new_member || $lockedRow->validation_status !== 'valid' || ($lockedRow->matched_member_id && !$lockedRow->member_created)) {
+                    throw new RuntimeException('The staging row is no longer eligible for new-member creation.');
+                }
+
                 /*
                 |--------------------------------------------------------------------------
                 | Check Again After Lock
@@ -497,30 +494,7 @@ if (!$postingUserId) {
                     );
                 }
 
-                /*
-                |--------------------------------------------------------------------------
-                | Re-check National ID
-                |--------------------------------------------------------------------------
-                */
-
-                $nationalIdExists =
-                    Member::query()
-                        ->where(
-                            'national_id_normalized',
-                            $normalizedNationalId
-                        )
-                        ->lockForUpdate()
-                        ->exists();
-
-                if ($nationalIdExists) {
-                    throw new RuntimeException(
-                        'Excel row '
-                        . $row->row_number
-                        . ': National ID '
-                        . $nationalId
-                        . ' was assigned to another member before posting completed.'
-                    );
-                }
+                // A shared National ID does not by itself prohibit a new membership.
 
                 /*
                 |--------------------------------------------------------------------------
