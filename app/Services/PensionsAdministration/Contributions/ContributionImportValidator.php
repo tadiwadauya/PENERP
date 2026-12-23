@@ -830,9 +830,13 @@ class ContributionImportValidator
             if (!$batch->employer || !$batch->contributionPeriod) {
                 throw new RuntimeException('Batch employer or contribution period is missing.');
             }
-            if ($batch->status !== 'awaiting_review' || (int) ($batch->posted_rows ?? 0) !== 0) {
-                throw new RuntimeException('Only awaiting-review batches with no posted rows may be revalidated.');
+            if (!in_array($batch->status, ['awaiting_review', 'posting_failed'], true) || (int) ($batch->posted_rows ?? 0) !== 0 || $batch->posted_at !== null) {
+                throw new RuntimeException('Only unposted awaiting-review or posting-failed batches may be revalidated.');
             }
+            if (DB::table('member_contributions')->where('import_batch_id', $batch->id)->exists()) {
+                throw new RuntimeException('Live contribution transactions already exist for this batch. Recovery stopped.');
+            }
+            $recoveringFailedPosting = $batch->status === 'posting_failed';
             $rows = ContributionImportRow::query()->where('import_batch_id', $batch->id)
                 ->orderBy('row_number')->lockForUpdate()->get();
             if ($rows->isEmpty()) {
@@ -850,8 +854,18 @@ class ContributionImportValidator
                 throw new RuntimeException('Original contribution workbook is missing.');
             }
             $filePath = $disk->path($batch->file_path);
-            if (filled($batch->file_hash) && !hash_equals(strtolower((string) $batch->file_hash), hash_file('sha256', $filePath))) {
-                throw new RuntimeException('Original contribution workbook checksum does not match.');
+            if (filled($batch->file_hash)) {
+                $storedHash = strtolower(trim((string) $batch->file_hash));
+                $algorithm = match (strlen($storedHash)) {
+                    40 => 'sha1',
+                    64 => 'sha256',
+                    default => throw new RuntimeException('Unsupported original workbook checksum format.'),
+                };
+                if (!hash_equals($storedHash, hash_file($algorithm, $filePath))) {
+                    throw new RuntimeException('Original contribution workbook checksum does not match.');
+                }
+            } elseif ($recoveringFailedPosting) {
+                throw new RuntimeException('A failed-posting batch must have a verified original workbook checksum.');
             }
             $excel = $this->excelReader->inspect($filePath);
             $byNumber = $rows->keyBy(fn ($row) => (int) $row->row_number);
@@ -928,7 +942,7 @@ class ContributionImportValidator
                 }
                 $this->addTotals($totals, $data);
                 $row->update([
-                    'raw_data' => $excelRow['raw_data'] ?? [],
+                    // Preserve original staging evidence during revalidation.
                     'normalized_data' => $data,
                     'matched_member_id' => $member?->id,
                     'match_type' => $matchType,
@@ -941,6 +955,14 @@ class ContributionImportValidator
             }
             if ($processed !== $rows->count() || $byNumber->isNotEmpty()) {
                 throw new RuntimeException('Workbook and staging row counts differ. Revalidation rolled back.');
+            }
+
+            if ($recoveringFailedPosting) {
+                foreach ($totals as $field => $amount) {
+                    if (number_format((float) $batch->{$field}, 4, '.', '') !== number_format($amount, 4, '.', '')) {
+                        throw new RuntimeException('Revalidation changed the original financial total: ' . $field . '. Recovery rolled back.');
+                    }
+                }
             }
 
             // Only statuses owned by this batch are modified. Do not overwrite other batches.
@@ -989,6 +1011,11 @@ class ContributionImportValidator
                 'progress_percentage' => 100,
                 'status' => 'awaiting_review',
                 'failure_reason' => null,
+                'approved_by' => null,
+                'approved_at' => null,
+                'approval_notes' => null,
+                'posted_by' => null,
+                'posting_user_id' => null,
                 'completed_at' => now(),
             ]));
             $batch->contributionPeriod->update([
@@ -1796,6 +1823,13 @@ class ContributionImportValidator
         | Staff Number
         |--------------------------------------------------------------------------
         */
+
+        foreach (['penad_member_number', 'pension_reference_number', 'penerp_member_number'] as $identifier) {
+            if (trim((string) ($data[$identifier] ?? '')) !== '') {
+                $errors[] = 'A proposed new member must not supply an existing membership identifier. Verify the source schedule.';
+                break;
+            }
+        }
 
         $staffNumber = trim(
             (string) (

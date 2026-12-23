@@ -5,10 +5,11 @@ namespace App\Services\PensionsAdministration\Contributions;
 use App\Models\PensionsAdministration\Updates\Employer;
 use App\Models\PensionsAdministration\Updates\Member;
 use App\Models\PensionsAdministration\Updates\MemberEmployment;
+use Illuminate\Support\Collection;
 
 class ContributionMemberMatcher
 {
-    public function match(Employer $employer, array $data): array
+    public function match(Employer $employer, array $data, bool $lockStaff = false): array
     {
         $penadNumber = $this->clean($data['penad_member_number'] ?? null);
         $pensionReference = $this->clean($data['pension_reference_number'] ?? null);
@@ -40,10 +41,13 @@ class ContributionMemberMatcher
 
         $penadMember = $penadMatches->first();
 
-        $staffMatches = $staffNumber
-            ? MemberEmployment::query()->with('member')->where('employer_id', $employer->id)
-                ->where('staff_number', $staffNumber)->get()
+        $staffMatches = $staffNumber !== null
+            ? $this->staffMatches($employer, $staffNumber, $lockStaff)
             : collect();
+
+        if ($staffMatches->contains(fn ($employment) => !$employment->member)) {
+            return $this->conflict($penadMember, 'Staff number identifies an employment without an available membership. Review the employment record.');
+        }
 
         $staffMemberIds = $staffMatches->pluck('member_id')->map(fn ($id) => (int) $id)->unique()->values();
         if ($staffMemberIds->count() > 1) {
@@ -65,6 +69,9 @@ class ContributionMemberMatcher
                 return $this->conflict($penadMember, 'PENERP Member Number ' . $penerpNumber . ' is assigned to more than one membership.');
             }
             $penerpMember = $penerpMatches->first();
+            if (!$penerpMember) {
+                return $this->conflict($penadMember, 'PENERP Member Number ' . $penerpNumber . ' is not registered. Verify the membership identifier before proceeding.');
+            }
         }
 
         if ($penadNumber) {
@@ -73,7 +80,7 @@ class ContributionMemberMatcher
                     return $this->conflict(null, 'PenAd Member Number ' . $penadNumber . ' is not registered, but another identifier identifies an existing membership. Verify the PenAd number.');
                 }
 
-                return $this->newMember();
+                return $this->conflict(null, 'PenAd Member Number ' . $penadNumber . ' is not registered. A proposed new member must not supply an existing membership identifier. Verify or correct the source schedule.');
             }
 
             if ($staffMember && (int) $staffMember->id !== (int) $penadMember->id) {
@@ -125,6 +132,46 @@ class ContributionMemberMatcher
         // No existing membership was identified. The validator must still
         // enforce all mandatory fields and duplicate checks for new members.
         return $this->newMember();
+    }
+
+    /**
+     * Staff numbers are employer-scoped. For digit-only identifiers, compare
+     * without leading zeros, but never cast to an integer or modify the source.
+     * Keep all candidate memberships so the existing ambiguity rules apply.
+     */
+    public function staffMatches(Employer $employer, string $staffNumber, bool $lockForUpdate = false): Collection
+    {
+        $staffNumber = trim($staffNumber);
+        if ($staffNumber === '') {
+            return collect();
+        }
+
+        $query = MemberEmployment::query()->with('member')->where('employer_id', $employer->id);
+        if ($lockForUpdate) {
+            $query->lockForUpdate();
+        }
+
+        $digits = $this->canonicalNumericStaff($staffNumber);
+        if ($digits === null) {
+            return $query->where('staff_number', $staffNumber)->get();
+        }
+
+        // Narrow candidates in SQL Server, then require an exact canonical
+        // numeric comparison in PHP. No TRY_CONVERT, integer overflow, or
+        // accidental matching of alphanumeric staff references.
+        return $query->whereRaw('LTRIM(RTRIM(staff_number)) LIKE ?', ['%' . $digits])
+            ->get()
+            ->filter(fn ($employment) => $this->canonicalNumericStaff((string) $employment->staff_number) === $digits)
+            ->values();
+    }
+
+    private function canonicalNumericStaff(string $staffNumber): ?string
+    {
+        $staffNumber = trim($staffNumber);
+        if (preg_match('/^[0-9]+$/D', $staffNumber) !== 1) {
+            return null;
+        }
+        return ltrim($staffNumber, '0') ?: '0';
     }
 
     private function nationalIdConflicts(Member $member, ?string $nationalId): bool

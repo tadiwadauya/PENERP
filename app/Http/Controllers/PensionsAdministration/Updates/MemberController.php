@@ -760,13 +760,18 @@ class MemberController extends Controller
         ]);
 
 
+        $employment = $member->currentEmployment ?? $member->employments()
+            ->orderByDesc('effective_from')->orderByDesc('id')->first();
+
         $employers =
             Employer::query()
                 ->with('employerGroup')
-                ->where(
-                    'is_active',
-                    true
-                )
+                ->where(function ($query) use ($employment) {
+                    $query->where('is_active', true);
+                    if ($employment) {
+                        $query->orWhere('id', $employment->employer_id);
+                    }
+                })
                 ->orderBy('name')
                 ->get();
 
@@ -775,7 +780,7 @@ class MemberController extends Controller
             'pensions-administration.updates.members.edit',
             compact(
                 'member',
-                'employers'
+                'employers', 'employment'
             )
         );
     }
@@ -792,10 +797,22 @@ class MemberController extends Controller
         Member $member
     ): RedirectResponse {
         $validated =
-            $this->validateMember(
-                $request
-            );
+            $this->validateMember($request, $member);
 
+
+        $validated['membership_status'] = $validated['membership_status'] ?? $member->membership_status;
+        if ($validated['membership_status'] !== $member->membership_status) {
+            $request->validate([
+                'movement_type' => 'required|string|max:50',
+                'status_effective_date' => 'required|date',
+                'status_change_reason' => 'required|string|max:1000',
+            ]);
+        }
+        foreach (['national_id'] as $field) {
+            if (!array_key_exists($field, $validated)) {
+                $validated[$field] = $member->$field;
+            }
+        }
 
         $normalizedId =
             Member::normalizeNationalId(
@@ -846,19 +863,16 @@ class MemberController extends Controller
 
                     $member->update([
                         'penad_member_number' =>
-                            $validated[
-                                'penad_member_number'
-                            ] ?? null,
+                            array_key_exists('penad_member_number', $validated) ? $validated['penad_member_number'] : $member->penad_member_number,
 
                         'fundworx_member_number' =>
-                            $validated[
-                                'fundworx_member_number'
-                            ] ?? null,
+                            array_key_exists('fundworx_member_number', $validated) ? $validated['fundworx_member_number'] : $member->fundworx_member_number,
 
                         'title' =>
-                            $validated['title']
-                            ?? null,
+                            array_key_exists('title', $validated) ? $validated['title'] : $member->title,
 
+                        'other_names' => array_key_exists('other_names', $validated) ? $validated['other_names'] : $member->other_names,
+                        'maiden_name' => array_key_exists('maiden_name', $validated) ? $validated['maiden_name'] : $member->maiden_name,
                         'surname' =>
                             $validated['surname'],
 
@@ -866,110 +880,70 @@ class MemberController extends Controller
                             $validated['first_names'],
 
                         'national_id' =>
-                            $validated[
-                                'national_id'
-                            ] ?? null,
+                            array_key_exists('national_id', $validated) ? $validated['national_id'] : $member->national_id,
 
                         'national_id_normalized' =>
                             $normalizedId,
 
                         'date_of_birth' =>
-                            $validated[
-                                'date_of_birth'
-                            ] ?? null,
+                            array_key_exists('date_of_birth', $validated) ? $validated['date_of_birth'] : $member->date_of_birth,
 
                         'gender' =>
-                            $validated['gender']
-                            ?? null,
+                            array_key_exists('gender', $validated) ? $validated['gender'] : $member->gender,
 
                         'marital_status' =>
-                            $validated[
-                                'marital_status'
-                            ] ?? null,
+                            array_key_exists('marital_status', $validated) ? $validated['marital_status'] : $member->marital_status,
 
                         'occupation' =>
-                            $validated[
-                                'occupation'
-                            ] ?? null,
+                            array_key_exists('occupation', $validated) ? $validated['occupation'] : $member->occupation,
 
                         'email' =>
-                            $validated['email']
-                            ?? null,
+                            array_key_exists('email', $validated) ? $validated['email'] : $member->email,
 
                         'secondary_email' =>
-                            $validated[
-                                'secondary_email'
-                            ] ?? null,
+                            array_key_exists('secondary_email', $validated) ? $validated['secondary_email'] : $member->secondary_email,
 
                         'cell_number' =>
-                            $validated[
-                                'cell_number'
-                            ] ?? null,
+                            array_key_exists('cell_number', $validated) ? $validated['cell_number'] : $member->cell_number,
 
                         'secondary_cell_number' =>
-                            $validated[
-                                'secondary_cell_number'
-                            ] ?? null,
+                            array_key_exists('secondary_cell_number', $validated) ? $validated['secondary_cell_number'] : $member->secondary_cell_number,
 
                         'physical_address_1' =>
-                            $validated[
-                                'physical_address_1'
-                            ] ?? null,
+                            array_key_exists('physical_address_1', $validated) ? $validated['physical_address_1'] : $member->physical_address_1,
 
                         'physical_address_2' =>
-                            $validated[
-                                'physical_address_2'
-                            ] ?? null,
+                            array_key_exists('physical_address_2', $validated) ? $validated['physical_address_2'] : $member->physical_address_2,
 
                         'physical_address_3' =>
-                            $validated[
-                                'physical_address_3'
-                            ] ?? null,
+                            array_key_exists('physical_address_3', $validated) ? $validated['physical_address_3'] : $member->physical_address_3,
 
                         'physical_suburb' =>
-                            $validated[
-                                'physical_suburb'
-                            ] ?? null,
+                            array_key_exists('physical_suburb', $validated) ? $validated['physical_suburb'] : $member->physical_suburb,
 
                         'physical_city' =>
-                            $validated[
-                                'physical_city'
-                            ] ?? null,
+                            array_key_exists('physical_city', $validated) ? $validated['physical_city'] : $member->physical_city,
 
                         'physical_country' =>
-                            $validated[
-                                'physical_country'
-                            ] ?? 'Zimbabwe',
+                            array_key_exists('physical_country', $validated) ? $validated['physical_country'] : $member->physical_country,
 
                         'postal_address_1' =>
-                            $validated[
-                                'postal_address_1'
-                            ] ?? null,
+                            array_key_exists('postal_address_1', $validated) ? $validated['postal_address_1'] : $member->postal_address_1,
 
                         'postal_address_2' =>
-                            $validated[
-                                'postal_address_2'
-                            ] ?? null,
+                            array_key_exists('postal_address_2', $validated) ? $validated['postal_address_2'] : $member->postal_address_2,
 
                         'postal_address_3' =>
-                            $validated[
-                                'postal_address_3'
-                            ] ?? null,
+                            array_key_exists('postal_address_3', $validated) ? $validated['postal_address_3'] : $member->postal_address_3,
 
                         'postal_city' =>
-                            $validated[
-                                'postal_city'
-                            ] ?? null,
+                            array_key_exists('postal_city', $validated) ? $validated['postal_city'] : $member->postal_city,
 
                         'postal_country' =>
-                            $validated[
-                                'postal_country'
-                            ] ?? 'Zimbabwe',
+                            array_key_exists('postal_country', $validated) ? $validated['postal_country'] : $member->postal_country,
 
                         'date_joined_fund' =>
-                            $validated[
-                                'date_joined_fund'
-                            ] ?? null,
+                            array_key_exists('date_joined_fund', $validated) ? $validated['date_joined_fund'] : $member->date_joined_fund,
 
                         'membership_status' =>
                             $validated[
@@ -977,9 +951,7 @@ class MemberController extends Controller
                             ],
 
                         'is_active' =>
-                            $validated[
-                                'membership_status'
-                            ] === 'active',
+                            $oldStatus === $validated['membership_status'] ? $member->is_active : $validated['membership_status'] === 'active',
 
                         'updated_by' =>
                             auth()->id(),
@@ -1394,6 +1366,28 @@ class MemberController extends Controller
                 ->first();
 
 
+        $historicalOnly = !$currentEmployment;
+        $currentEmployment ??= $member->employments()->orderByDesc('effective_from')->orderByDesc('id')->first();
+        if (!array_key_exists('employer_id', $validated)) {
+            $validated['employer_id'] = $currentEmployment?->employer_id;
+        }
+        if ($currentEmployment) {
+            foreach (['staff_number', 'vote_number', 'branch', 'department', 'date_joined_employer'] as $field) {
+                if (!array_key_exists($field, $validated)) {
+                    $validated[$field] = $currentEmployment->$field;
+                }
+            }
+        }
+        if ($historicalOnly && $currentEmployment && (int) ($validated['employer_id'] ?? 0) !== (int) $currentEmployment->employer_id) {
+            throw ValidationException::withMessages(['employer_id' => 'Use the employment movement process to change a closed employment.']);
+        }
+        if (!$currentEmployment && $member->membership_status !== 'active' && !empty($validated['employer_id'])) {
+            throw ValidationException::withMessages(['employer_id' => 'Cannot create current employment for a non-active member through this form.']);
+        }
+        if (empty($validated['employer_id']) && !empty($validated['staff_number'])) {
+            throw ValidationException::withMessages(['employer_id' => 'Select an employer before saving a staff number.']);
+        }
+
         $newEmployerId =
             !empty(
                 $validated['employer_id']
@@ -1562,6 +1556,7 @@ class MemberController extends Controller
             ===
             $newEmployerId
         ) {
+            if ((string) $currentEmployment->staff_number !== (string) ($validated['staff_number'] ?? null)) {
             $this->validateStaffNumber(
                 employerId:
                     $newEmployerId,
@@ -1576,6 +1571,8 @@ class MemberController extends Controller
             );
 
 
+            }
+            if ((string) $currentEmployment->vote_number !== (string) ($validated['vote_number'] ?? null)) {
             $this->validateVoteNumber(
                 employerId:
                     $newEmployerId,
@@ -1586,6 +1583,8 @@ class MemberController extends Controller
                     ] ?? null
             );
 
+
+            }
 
             $oldValues =
                 $this->auditService
@@ -2097,7 +2096,7 @@ class MemberController extends Controller
     */
 
     private function validateMember(
-        Request $request
+        Request $request, ?Member $member = null
     ): array {
         return $request->validate([
             'penad_member_number' => [
@@ -2130,6 +2129,8 @@ class MemberController extends Controller
                 'max:200',
             ],
 
+            'other_names' => ['nullable', 'string', 'max:200'],
+            'maiden_name' => ['nullable', 'string', 'max:150'],
             'national_id' => [
                 'nullable',
                 'string',
@@ -2190,8 +2191,8 @@ class MemberController extends Controller
             ],
 
             'membership_status' => [
-                'required',
-                'in:active,dormant,inactive,suspended',
+                $member ? 'sometimes' : 'required',
+                \Illuminate\Validation\Rule::in(array_unique(array_filter(['active', 'dormant', 'inactive', 'suspended', 'exited', 'retired', 'deferred', $member?->membership_status]))),
             ],
 
 

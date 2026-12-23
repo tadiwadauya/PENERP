@@ -461,6 +461,16 @@ if (!$postingUserId) {
                     }
                 }
 
+                // Re-check the locked staging data using the very same rules
+                // as the validator (including employer-scoped leading zeros).
+                if (($lockedRow->normalized_data ?? []) !== $data) {
+                    throw new RuntimeException('The staging row changed during posting. Revalidate the batch.');
+                }
+                $match = app(ContributionMemberMatcher::class)->match($batch->employer, $data, true);
+                if (($match['conflict'] ?? false) || ($match['match_type'] ?? null) !== 'new_member' || ($match['member'] ?? null)) {
+                    throw new RuntimeException('Excel row ' . $row->row_number . ': new-member identity no longer passes validation. ' . ($match['message'] ?? 'An existing membership was found.'));
+                }
+
                 /*
                 |--------------------------------------------------------------------------
                 | Re-check Staff Number

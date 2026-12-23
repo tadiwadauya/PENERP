@@ -196,6 +196,11 @@
                                 -
                             </option>
 
+                            @php($storedValue = old('title', $member->title))
+                            @if($storedValue !== null && $storedValue !== '' && !in_array((string) $storedValue, ['Mr', 'Mrs', 'Ms', 'Dr'], true))
+                                <option value="{{ $storedValue }}" selected>{{ $storedValue }}</option>
+                            @endif
+
                             @foreach([
                                 'Mr',
                                 'Mrs',
@@ -273,6 +278,14 @@
                 </div>
 
 
+                <div class="col-md-6 mb-3">
+                    <label class="form-label">Other Names</label>
+                    <input type="text" name="other_names" class="form-control" value="{{ old('other_names', $member->other_names) }}">
+                </div>
+                <div class="col-md-6 mb-3">
+                    <label class="form-label">Maiden Name</label>
+                    <input type="text" name="maiden_name" class="form-control" value="{{ old('maiden_name', $member->maiden_name) }}">
+                </div>
                 <div class="col-md-4">
 
                     <div class="mb-3">
@@ -341,6 +354,11 @@
                                 Select
                             </option>
 
+                            @php($storedValue = old('gender', $member->gender))
+                            @if($storedValue !== null && $storedValue !== '' && !in_array((string) $storedValue, ['Male', 'Female'], true))
+                                <option value="{{ $storedValue }}" selected>{{ $storedValue }}</option>
+                            @endif
+
                             @foreach([
                                 'Male',
                                 'Female'
@@ -384,6 +402,11 @@
                             <option value="">
                                 Select
                             </option>
+
+                            @php($storedValue = old('marital_status', $member->marital_status))
+                            @if($storedValue !== null && $storedValue !== '' && !in_array((string) $storedValue, ['Single', 'Married', 'Divorced', 'Widowed'], true))
+                                <option value="{{ $storedValue }}" selected>{{ $storedValue }}</option>
+                            @endif
 
                             @foreach([
                                 'Single',
@@ -594,7 +617,7 @@
         <div class="card-body">
 
             <h4 class="header-title">
-                Current Employment
+                Employment Details
             </h4>
 
 
@@ -602,7 +625,7 @@
 
                 <i class="mdi mdi-information-outline me-1"></i>
 
-                Changing the employer does not overwrite the
+                For closed employment, only details may be corrected here. Changing the current employer does not overwrite the
                 previous employment. PENERP will close the old
                 employment record and create a new employment
                 history record.
@@ -627,7 +650,7 @@
                         >
 
                             <option value="">
-                                No Current Employer
+                                No Employer
                             </option>
 
 
@@ -641,8 +664,7 @@
                                     @selected(
                                         old(
                                             'employer_id',
-                                            $member
-                                                ->currentEmployment
+                                            $employment
                                                 ?->employer_id
                                         )
                                         == $employer->id
@@ -689,8 +711,7 @@
                             class="form-control"
                             value="{{ old(
                                 'staff_number',
-                                $member
-                                    ->currentEmployment
+                                $employment
                                     ?->staff_number
                             ) }}"
                         >
@@ -714,8 +735,7 @@
                             class="form-control"
                             value="{{ old(
                                 'vote_number',
-                                $member
-                                    ->currentEmployment
+                                $employment
                                     ?->vote_number
                             ) }}"
                         >
@@ -739,8 +759,7 @@
                             class="form-control"
                             value="{{ old(
                                 'date_joined_employer',
-                                $member
-                                    ->currentEmployment
+                                $employment
                                     ?->date_joined_employer
                                     ?->format('Y-m-d')
                             ) }}"
@@ -765,8 +784,7 @@
                             class="form-control"
                             value="{{ old(
                                 'department',
-                                $member
-                                    ->currentEmployment
+                                $employment
                                     ?->department
                             ) }}"
                         >
@@ -790,8 +808,7 @@
                             class="form-control"
                             value="{{ old(
                                 'branch',
-                                $member
-                                    ->currentEmployment
+                                $employment
                                     ?->branch
                             ) }}"
                         >
@@ -865,11 +882,19 @@
                             required
                         >
 
+                            @php($storedValue = old('membership_status', $member->membership_status))
+                            @if($storedValue !== null && $storedValue !== '' && !in_array((string) $storedValue, ['active', 'dormant', 'inactive', 'suspended', 'exited', 'retired', 'deferred'], true))
+                                <option value="{{ $storedValue }}" selected>{{ $storedValue }}</option>
+                            @endif
+
                             @foreach([
                                 'active' => 'Active',
                                 'dormant' => 'Dormant',
                                 'inactive' => 'Inactive',
                                 'suspended' => 'Suspended',
+                                'exited' => 'Exited',
+                                'retired' => 'Retired',
+                                'deferred' => 'Deferred',
                             ] as $value => $label)
 
                                 <option
@@ -912,27 +937,27 @@
                                 Select if status changes
                             </option>
 
-                            <option value="REINSTATEMENT">
+                            <option value="REINSTATEMENT" @selected(old('movement_type') === 'REINSTATEMENT')>
                                 Reinstatement
                             </option>
 
-                            <option value="SUSPENSION">
+                            <option value="SUSPENSION" @selected(old('movement_type') === 'SUSPENSION')>
                                 Suspension
                             </option>
 
-                            <option value="DORMANT">
+                            <option value="DORMANT" @selected(old('movement_type') === 'DORMANT')>
                                 Dormant
                             </option>
 
-                            <option value="INACTIVE">
+                            <option value="INACTIVE" @selected(old('movement_type') === 'INACTIVE')>
                                 Inactive
                             </option>
 
-                            <option value="CORRECTION">
+                            <option value="CORRECTION" @selected(old('movement_type') === 'CORRECTION')>
                                 Correction
                             </option>
 
-                            <option value="STATUS_CHANGE">
+                            <option value="STATUS_CHANGE" @selected(old('movement_type') === 'STATUS_CHANGE')>
                                 Other Status Change
                             </option>
 
@@ -1114,7 +1139,7 @@
                                     'physical_country',
                                     $member
                                         ->physical_country
-                                    ?? 'Zimbabwe'
+                                    
                                 ) }}"
                             >
 
@@ -1212,7 +1237,7 @@
                                     'postal_country',
                                     $member
                                         ->postal_country
-                                    ?? 'Zimbabwe'
+                                    
                                 ) }}"
                             >
 
